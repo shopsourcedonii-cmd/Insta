@@ -13,9 +13,7 @@ from datetime import datetime
 import instaloader
 import yt_dlp
 import aiohttp
-from telegram import Update, InputFile
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
-from telegram.constants import ParseMode
+from aiohttp import ClientSession, ClientTimeout
 
 # تلاش برای import instagrapi
 try:
@@ -27,11 +25,11 @@ except ImportError:
     Client = None
 
 # ================== تنظیمات ==================
-# توکن ربات تلگرام - مقدار خود را وارد کنید
-TELEGRAM_BOT_TOKEN = "7880725906:AAHTNy_U8_MkX2tf3TVZl2z18kqUMf8AtAQ"  # <-- اینجا توکن خود را قرار دهید
-
-# آیدی عددی ادمین‌ها (فقط این کاربران می‌توانند لاگین کنند)
-ADMIN_USER_IDS = [5914346958]  # <-- آیدی خود را وارد کنید
+TELEGRAM_BOT_TOKEN = "7880725906:AAGl6SkuoxNeUDsjSW-fcOaxW3RpmJmpGrg"  # توکن ربات خود را وارد کنید
+ADMIN_USER_IDS = [5914346958]  # آیدی عددی ادمین را وارد کنید
+TELEGRAM_API_URL = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
+POLLING_TIMEOUT = 30  # ثانیه
+MAX_UPDATE_ID = 0  # برای پیگیری آخرین آپدیت
 
 # ================== لاگینگ ==================
 logging.basicConfig(
@@ -330,7 +328,6 @@ class ProfessionalInstagramDownloader:
                 os.makedirs(target_dir, exist_ok=True)
                 for story_bundle in stories_iter:
                     for item in story_bundle.get_items():
-                        # instaloader دانلود می‌کند و فایل را در target_dir می‌ریزد
                         self.IL.download_storyitem(item, target=target_dir)
                         info = {
                             'id': item.mediaid,
@@ -517,315 +514,390 @@ class ProfessionalInstagramDownloader:
         except Exception as e:
             logger.error(f"❌ خطا در ذخیره JSON: {e}")
 
-# ================== ربات تلگرام ==================
-downloader = ProfessionalInstagramDownloader()
+# ================== ربات تلگرام با aiohttp ==================
+class InstagramBot:
+    def __init__(self, token: str, admin_ids: List[int]):
+        self.token = token
+        self.api_url = f"https://api.telegram.org/bot{token}"
+        self.admin_ids = admin_ids
+        self.downloader = ProfessionalInstagramDownloader()
+        self.offset = 0  # برای long polling
+        self.user_sessions = {}  # برای ذخیره مراحل لاگین هر کاربر
 
-async def load_sessions():
-    if os.path.exists("session/instagram_session"):
-        try:
-            downloader.IL.load_session_from_file(None, "session/instagram_session")
-            downloader.is_logged_in = True
-            logger.info("✅ سشن instaloader بارگذاری شد.")
-        except Exception as e:
-            logger.warning(f"⚠️ خطا در بارگذاری سشن instaloader: {e}")
+    async def send_message(self, chat_id: int, text: str, parse_mode: str = None):
+        """ارسال پیام متنی"""
+        url = f"{self.api_url}/sendMessage"
+        payload = {'chat_id': chat_id, 'text': text}
+        if parse_mode:
+            payload['parse_mode'] = parse_mode
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, json=payload) as resp:
+                return await resp.json()
 
-    if INSTAGRAPI_AVAILABLE and os.path.exists("session/instagrapi_session.json"):
-        try:
-            downloader.ig_client = Client()
-            downloader.ig_client.load_settings("session/instagrapi_session.json")
-            downloader.ig_client.get_timeline_feed()
-            downloader.is_instagrapi_logged_in = True
-            logger.info("✅ سشن instagrapi بارگذاری شد.")
-        except Exception as e:
-            logger.warning(f"⚠️ خطا در بارگذاری سشن instagrapi: {e}")
+    async def send_photo(self, chat_id: int, photo_path: str, caption: str = None):
+        """ارسال عکس"""
+        url = f"{self.api_url}/sendPhoto"
+        data = aiohttp.FormData()
+        data.add_field('chat_id', str(chat_id))
+        if caption:
+            data.add_field('caption', caption)
+        data.add_field('photo', open(photo_path, 'rb'), filename=os.path.basename(photo_path))
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, data=data) as resp:
+                return await resp.json()
 
-def is_admin(user_id: int) -> bool:
-    return user_id in ADMIN_USER_IDS
+    async def send_video(self, chat_id: int, video_path: str, caption: str = None):
+        """ارسال ویدیو"""
+        url = f"{self.api_url}/sendVideo"
+        data = aiohttp.FormData()
+        data.add_field('chat_id', str(chat_id))
+        if caption:
+            data.add_field('caption', caption)
+        data.add_field('video', open(video_path, 'rb'), filename=os.path.basename(video_path))
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, data=data) as resp:
+                return await resp.json()
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "🤖 ربات دانلودر اینستاگرام\n\n"
-        "دستورات:\n"
-        "/profile [username یا لینک] - اطلاعات پروفایل\n"
-        "/download [لینک پست] - دانلود پست (عکس/ویدیو/آلبوم)\n"
-        "/login_instaloader - لاگین با instaloader (فقط ادمین)\n"
-        "/login_instagrapi - لاگین با instagrapi (فقط ادمین)\n"
-        "/stories [username] - دانلود استوری‌ها (نیاز به لاگین)\n"
-        "/highlights [username] - دانلود هایلایت‌ها (نیاز به لاگین)\n"
-        "/profilepic [username] - دریافت عکس پروفایل\n"
-        "/logout - خروج از حساب (فقط ادمین)"
-    )
+    async def send_chat_action(self, chat_id: int, action: str):
+        """ارسال وضعیت تایپ (برای نمایش در حال دانلود)"""
+        url = f"{self.api_url}/sendChatAction"
+        payload = {'chat_id': chat_id, 'action': action}
+        async with aiohttp.ClientSession() as session:
+            await session.post(url, json=payload)
 
-async def profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    args = context.args
-    if not args:
-        await update.message.reply_text("❌ لطفاً نام کاربری یا لینک پروفایل را وارد کنید.\nمثال: /profile therock")
-        return
-    input_text = args[0].strip()
-    match = re.search(r'instagram\.com/([^/?]+)', input_text)
-    username = match.group(1) if match else input_text
-    username = username.strip('/')
+    def is_admin(self, user_id: int) -> bool:
+        return user_id in self.admin_ids
 
-    await update.message.reply_text(f"🔍 در حال دریافت اطلاعات @{username} ...")
-    try:
-        profile_info = await asyncio.to_thread(downloader.get_profile_info, username)
-        if profile_info:
-            text = (
-                f"👤 *اطلاعات پروفایل @{profile_info['username']}*\n"
-                f"📛 نام کامل: {profile_info['full_name']}\n"
-                f"📊 فالوور: {profile_info['followers']:,}\n"
-                f"👥 فالوینگ: {profile_info['following']:,}\n"
-                f"📸 تعداد پست: {profile_info['posts_count']}\n"
-                f"🔒 خصوصی: {'✅' if profile_info['is_private'] else '❌'}\n"
-                f"✔️ تأیید شده: {'✅' if profile_info['is_verified'] else '❌'}\n"
-                f"📝 بیو: {profile_info['bio'][:200]}{'...' if len(profile_info['bio']) > 200 else ''}"
+    async def handle_command(self, update: Dict):
+        """پردازش دستورات"""
+        message = update.get('message')
+        if not message:
+            return
+        chat_id = message['chat']['id']
+        user_id = message['from']['id']
+        text = message.get('text', '').strip()
+
+        if text.startswith('/start'):
+            await self.send_message(chat_id,
+                "🤖 ربات دانلودر اینستاگرام\n\n"
+                "دستورات:\n"
+                "/profile [username یا لینک] - اطلاعات پروفایل\n"
+                "/profilepic [username] - دریافت عکس پروفایل\n"
+                "/download [لینک پست] - دانلود پست (عکس/ویدیو/آلبوم)\n"
+                "/stories [username] - دانلود استوری‌ها (نیاز به لاگین)\n"
+                "/highlights [username] - دانلود هایلایت‌ها (نیاز به لاگین)\n"
+                "/login_instaloader - لاگین با instaloader (فقط ادمین)\n"
+                "/login_instagrapi - لاگین با instagrapi (فقط ادمین)\n"
+                "/logout - خروج از حساب (فقط ادمین)"
             )
-            await update.message.reply_text(text, parse_mode=ParseMode.MARKDOWN)
-            # ارسال عکس پروفایل
-            pic_path = await asyncio.to_thread(downloader.download_profile_picture, username)
+
+        elif text.startswith('/profile'):
+            parts = text.split(maxsplit=1)
+            if len(parts) < 2:
+                await self.send_message(chat_id, "❌ لطفاً نام کاربری یا لینک پروفایل را وارد کنید.\nمثال: /profile therock")
+                return
+            input_text = parts[1]
+            match = re.search(r'instagram\.com/([^/?]+)', input_text)
+            username = match.group(1) if match else input_text
+            username = username.strip('/')
+
+            await self.send_message(chat_id, f"🔍 در حال دریافت اطلاعات @{username} ...")
+            try:
+                profile_info = await asyncio.to_thread(self.downloader.get_profile_info, username)
+                if profile_info:
+                    text = (
+                        f"👤 *اطلاعات پروفایل @{profile_info['username']}*\n"
+                        f"📛 نام کامل: {profile_info['full_name']}\n"
+                        f"📊 فالوور: {profile_info['followers']:,}\n"
+                        f"👥 فالوینگ: {profile_info['following']:,}\n"
+                        f"📸 تعداد پست: {profile_info['posts_count']}\n"
+                        f"🔒 خصوصی: {'✅' if profile_info['is_private'] else '❌'}\n"
+                        f"✔️ تأیید شده: {'✅' if profile_info['is_verified'] else '❌'}\n"
+                        f"📝 بیو: {profile_info['bio'][:200]}{'...' if len(profile_info['bio']) > 200 else ''}"
+                    )
+                    await self.send_message(chat_id, text, parse_mode='Markdown')
+                    # ارسال عکس پروفایل
+                    pic_path = await asyncio.to_thread(self.downloader.download_profile_picture, username)
+                    if pic_path and os.path.exists(pic_path):
+                        await self.send_photo(chat_id, pic_path)
+                else:
+                    await self.send_message(chat_id, "❌ خطا در دریافت اطلاعات. ممکن است نام کاربری اشتباه باشد.")
+            except Exception as e:
+                logger.exception("خطا در /profile")
+                await self.send_message(chat_id, f"❌ خطا: {str(e)}")
+
+        elif text.startswith('/profilepic'):
+            parts = text.split(maxsplit=1)
+            if len(parts) < 2:
+                await self.send_message(chat_id, "❌ لطفاً نام کاربری را وارد کنید.\nمثال: /profilepic therock")
+                return
+            username = parts[1].strip()
+            await self.send_message(chat_id, f"🖼️ در حال دانلود عکس پروفایل @{username} ...")
+            pic_path = await asyncio.to_thread(self.downloader.download_profile_picture, username)
             if pic_path and os.path.exists(pic_path):
-                with open(pic_path, 'rb') as f:
-                    await update.message.reply_photo(photo=InputFile(f, filename=os.path.basename(pic_path)))
+                await self.send_photo(chat_id, pic_path)
+            else:
+                await self.send_message(chat_id, "❌ خطا در دانلود عکس پروفایل.")
+
+        elif text.startswith('/download'):
+            parts = text.split(maxsplit=1)
+            if len(parts) < 2:
+                await self.send_message(chat_id, "❌ لطفاً لینک پست را وارد کنید.\nمثال: /download https://www.instagram.com/p/Cxyz/")
+                return
+            url = parts[1].strip()
+            await self.send_message(chat_id, "⏬ در حال دریافت اطلاعات پست...")
+            try:
+                post_info = await asyncio.to_thread(self.downloader.get_post_info, url)
+                if not post_info or not post_info.get('files'):
+                    await self.send_message(chat_id, "❌ اطلاعات پست یافت نشد.")
+                    return
+
+                # دانلود فایل‌ها با aiohttp
+                files_to_send = []
+                for idx, file_info in enumerate(post_info['files']):
+                    file_url = file_info['url']
+                    ext = 'mp4' if file_info['type'] == 'video' else 'jpg'
+                    filename = f"downloads/posts/{post_info['shortcode']}_{idx}.{ext}"
+                    os.makedirs(os.path.dirname(filename), exist_ok=True)
+                    await self.send_message(chat_id, f"📥 در حال دانلود فایل {idx+1} از {len(post_info['files'])}...")
+                    success = await self.downloader.download_file_with_progress(file_url, filename)
+                    if success:
+                        files_to_send.append((filename, file_info['type']))
+                    else:
+                        await self.send_message(chat_id, f"⚠️ خطا در دانلود فایل {idx+1}.")
+
+                if not files_to_send:
+                    await self.send_message(chat_id, "❌ هیچ فایلی دانلود نشد.")
+                    return
+
+                # ارسال فایل‌ها به کاربر
+                for file_path, file_type in files_to_send:
+                    file_size = os.path.getsize(file_path)
+                    if file_size > 50 * 1024 * 1024:
+                        await self.send_message(chat_id, f"⚠️ فایل {os.path.basename(file_path)} بزرگتر از 50MB است و قابل ارسال نیست.")
+                        continue
+                    if file_type == 'video':
+                        await self.send_video(chat_id, file_path)
+                    else:
+                        await self.send_photo(chat_id, file_path)
+                    await asyncio.sleep(0.5)
+
+                # ذخیره متادیتا
+                info_path = f"downloads/posts/{post_info['shortcode']}_info.json"
+                self.downloader.save_json(post_info, info_path)
+                await self.send_message(chat_id, "✅ دانلود کامل شد.")
+
+            except Exception as e:
+                logger.exception("خطا در download")
+                await self.send_message(chat_id, f"❌ خطا: {str(e)}")
+
+        elif text.startswith('/stories'):
+            if not self.downloader.is_instagrapi_logged_in and not self.downloader.is_logged_in:
+                await self.send_message(chat_id, "❌ برای دانلود استوری نیاز به لاگین است. ابتدا با /login_instagrapi لاگین کنید.")
+                return
+            parts = text.split(maxsplit=1)
+            if len(parts) < 2:
+                await self.send_message(chat_id, "❌ لطفاً نام کاربری را وارد کنید.\nمثال: /stories therock")
+                return
+            username = parts[1].strip()
+            await self.send_message(chat_id, f"📖 در حال دانلود استوری‌های @{username} ...")
+            try:
+                stories_list = await asyncio.to_thread(self.downloader.download_stories, username)
+                if not stories_list:
+                    await self.send_message(chat_id, "📭 هیچ استوری فعالی یافت نشد.")
+                    return
+                await self.send_message(chat_id, f"✅ {len(stories_list)} استوری دانلود شد. در حال ارسال...")
+                for story in stories_list:
+                    path = story['local_path']
+                    if not os.path.exists(path):
+                        continue
+                    file_size = os.path.getsize(path)
+                    if file_size > 50 * 1024 * 1024:
+                        await self.send_message(chat_id, f"⚠️ استوری {story['id']} بزرگتر از 50MB است.")
+                        continue
+                    if story['is_video']:
+                        await self.send_video(chat_id, path)
+                    else:
+                        await self.send_photo(chat_id, path)
+                    await asyncio.sleep(0.5)
+            except Exception as e:
+                logger.exception("خطا در stories")
+                await self.send_message(chat_id, f"❌ خطا: {str(e)}")
+
+        elif text.startswith('/highlights'):
+            if not self.downloader.is_instagrapi_logged_in and not self.downloader.is_logged_in:
+                await self.send_message(chat_id, "❌ برای دانلود هایلایت نیاز به لاگین است.")
+                return
+            parts = text.split(maxsplit=1)
+            if len(parts) < 2:
+                await self.send_message(chat_id, "❌ لطفاً نام کاربری را وارد کنید.\nمثال: /highlights therock")
+                return
+            username = parts[1].strip()
+            await self.send_message(chat_id, f"⭐ در حال دانلود هایلایت‌های @{username} ...")
+            try:
+                highlights_list = await asyncio.to_thread(self.downloader.download_highlights, username)
+                if not highlights_list:
+                    await self.send_message(chat_id, "📭 هیچ هایلایتی یافت نشد.")
+                    return
+                await self.send_message(chat_id, f"✅ {len(highlights_list)} آیتم از هایلایت‌ها دانلود شد. در حال ارسال...")
+                for item in highlights_list:
+                    path = item['local_path']
+                    if not os.path.exists(path):
+                        continue
+                    file_size = os.path.getsize(path)
+                    if file_size > 50 * 1024 * 1024:
+                        await self.send_message(chat_id, f"⚠️ فایل {item['id']} بزرگتر از 50MB است.")
+                        continue
+                    if item['is_video']:
+                        await self.send_video(chat_id, path)
+                    else:
+                        await self.send_photo(chat_id, path)
+                    await asyncio.sleep(0.5)
+            except Exception as e:
+                logger.exception("خطا در highlights")
+                await self.send_message(chat_id, f"❌ خطا: {str(e)}")
+
+        elif text.startswith('/login_instaloader'):
+            if not self.is_admin(user_id):
+                await self.send_message(chat_id, "⛔ شما اجازه استفاده از این دستور را ندارید.")
+                return
+            self.user_sessions[user_id] = {'step': 'instaloader_username'}
+            await self.send_message(chat_id, "👤 لطفاً نام کاربری اینستاگرام را ارسال کنید:")
+
+        elif text.startswith('/login_instagrapi'):
+            if not INSTAGRAPI_AVAILABLE:
+                await self.send_message(chat_id, "❌ instagrapi نصب نیست. ابتدا نصب کنید.")
+                return
+            if not self.is_admin(user_id):
+                await self.send_message(chat_id, "⛔ شما اجازه استفاده از این دستور را ندارید.")
+                return
+            self.user_sessions[user_id] = {'step': 'instagrapi_username'}
+            await self.send_message(chat_id, "👤 لطفاً نام کاربری اینستاگرام را ارسال کنید:")
+
+        elif text.startswith('/logout'):
+            if not self.is_admin(user_id):
+                await self.send_message(chat_id, "⛔ شما اجازه استفاده از این دستور را ندارید.")
+                return
+            try:
+                os.remove("session/instagram_session")
+            except:
+                pass
+            try:
+                os.remove("session/instagrapi_session.json")
+            except:
+                pass
+            self.downloader.is_logged_in = False
+            self.downloader.is_instagrapi_logged_in = False
+            self.downloader.IL = instaloader.Instaloader()
+            self.downloader.ig_client = None
+            await self.send_message(chat_id, "✅ سشن پاک شد و از حساب خارج شدید.")
+
         else:
-            await update.message.reply_text("❌ خطا در دریافت اطلاعات. ممکن است نام کاربری اشتباه باشد.")
-    except Exception as e:
-        logger.exception("خطا در profile")
-        await update.message.reply_text(f"❌ خطا: {str(e)}")
+            # پیام عادی (برای مراحل لاگین)
+            await self.handle_login_step(user_id, chat_id, text)
 
-async def profilepic(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    args = context.args
-    if not args:
-        await update.message.reply_text("❌ لطفاً نام کاربری را وارد کنید.\nمثال: /profilepic therock")
-        return
-    username = args[0].strip()
-    await update.message.reply_text(f"🖼️ در حال دانلود عکس پروفایل @{username} ...")
-    pic_path = await asyncio.to_thread(downloader.download_profile_picture, username)
-    if pic_path and os.path.exists(pic_path):
-        with open(pic_path, 'rb') as f:
-            await update.message.reply_photo(photo=InputFile(f, filename=os.path.basename(pic_path)))
-    else:
-        await update.message.reply_text("❌ خطا در دانلود عکس پروفایل.")
-
-async def download(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    args = context.args
-    if not args:
-        await update.message.reply_text("❌ لطفاً لینک پست را وارد کنید.\nمثال: /download https://www.instagram.com/p/Cxyz/")
-        return
-    url = args[0].strip()
-    await update.message.reply_text("⏬ در حال دریافت اطلاعات پست...")
-    try:
-        post_info = await asyncio.to_thread(downloader.get_post_info, url)
-        if not post_info or not post_info.get('files'):
-            await update.message.reply_text("❌ اطلاعات پست یافت نشد.")
+    async def handle_login_step(self, user_id: int, chat_id: int, text: str):
+        """پردازش مراحل لاگین دو مرحله‌ای"""
+        session = self.user_sessions.get(user_id)
+        if not session:
             return
 
-        # دانلود فایل‌ها با aiohttp
-        files_to_send = []
-        for idx, file_info in enumerate(post_info['files']):
-            file_url = file_info['url']
-            ext = 'mp4' if file_info['type'] == 'video' else 'jpg'
-            filename = f"downloads/posts/{post_info['shortcode']}_{idx}.{ext}"
-            os.makedirs(os.path.dirname(filename), exist_ok=True)
-            await update.message.reply_text(f"📥 در حال دانلود فایل {idx+1} از {len(post_info['files'])}...")
-            success = await downloader.download_file_with_progress(file_url, filename)
-            if success:
-                files_to_send.append((filename, file_info['type']))
-            else:
-                await update.message.reply_text(f"⚠️ خطا در دانلود فایل {idx+1}.")
-
-        if not files_to_send:
-            await update.message.reply_text("❌ هیچ فایلی دانلود نشد.")
-            return
-
-        # ارسال فایل‌ها به کاربر
-        for file_path, file_type in files_to_send:
-            file_size = os.path.getsize(file_path)
-            if file_size > 50 * 1024 * 1024:
-                await update.message.reply_text(f"⚠️ فایل {os.path.basename(file_path)} بزرگتر از 50MB است و قابل ارسال نیست.")
-                continue
-            with open(file_path, 'rb') as f:
-                if file_type == 'video':
-                    await update.message.reply_video(video=InputFile(f, filename=os.path.basename(file_path)))
+        step = session.get('step')
+        if step == 'instaloader_username':
+            self.user_sessions[user_id]['username'] = text
+            self.user_sessions[user_id]['step'] = 'instaloader_password'
+            await self.send_message(chat_id, "🔒 لطفاً رمز عبور را ارسال کنید:")
+        elif step == 'instaloader_password':
+            username = session.get('username')
+            password = text
+            await self.send_message(chat_id, "🔄 در حال لاگین با instaloader...")
+            try:
+                success = await asyncio.to_thread(self.downloader.login, username, password)
+                if success:
+                    await self.send_message(chat_id, "✅ لاگین موفق. سشن ذخیره شد.")
                 else:
-                    await update.message.reply_photo(photo=InputFile(f, filename=os.path.basename(file_path)))
-            await asyncio.sleep(0.5)
-
-        # ذخیره متادیتا
-        info_path = f"downloads/posts/{post_info['shortcode']}_info.json"
-        downloader.save_json(post_info, info_path)
-        await update.message.reply_text("✅ دانلود کامل شد.")
-
-    except Exception as e:
-        logger.exception("خطا در download")
-        await update.message.reply_text(f"❌ خطا: {str(e)}")
-
-async def stories(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not downloader.is_instagrapi_logged_in and not downloader.is_logged_in:
-        await update.message.reply_text("❌ برای دانلود استوری نیاز به لاگین است. ابتدا با /login_instagrapi لاگین کنید.")
-        return
-    args = context.args
-    if not args:
-        await update.message.reply_text("❌ لطفاً نام کاربری را وارد کنید.\nمثال: /stories therock")
-        return
-    username = args[0].strip()
-    await update.message.reply_text(f"📖 در حال دانلود استوری‌های @{username} ...")
-    try:
-        stories_list = await asyncio.to_thread(downloader.download_stories, username)
-        if not stories_list:
-            await update.message.reply_text("📭 هیچ استوری فعالی یافت نشد.")
-            return
-        await update.message.reply_text(f"✅ {len(stories_list)} استوری دانلود شد. در حال ارسال...")
-        for story in stories_list:
-            path = story['local_path']
-            if not os.path.exists(path):
-                continue
-            file_size = os.path.getsize(path)
-            if file_size > 50 * 1024 * 1024:
-                await update.message.reply_text(f"⚠️ استوری {story['id']} بزرگتر از 50MB است.")
-                continue
-            with open(path, 'rb') as f:
-                if story['is_video']:
-                    await update.message.reply_video(video=InputFile(f, filename=os.path.basename(path)))
+                    await self.send_message(chat_id, "❌ لاگین ناموفق.")
+            except Exception as e:
+                await self.send_message(chat_id, f"❌ خطا: {str(e)}")
+            finally:
+                del self.user_sessions[user_id]
+        elif step == 'instagrapi_username':
+            self.user_sessions[user_id]['username'] = text
+            self.user_sessions[user_id]['step'] = 'instagrapi_password'
+            await self.send_message(chat_id, "🔒 لطفاً رمز عبور را ارسال کنید:")
+        elif step == 'instagrapi_password':
+            username = session.get('username')
+            password = text
+            await self.send_message(chat_id, "🔄 در حال لاگین با instagrapi...")
+            try:
+                success = await asyncio.to_thread(self.downloader.login_instagrapi, username, password)
+                if success:
+                    await self.send_message(chat_id, "✅ لاگین موفق. سشن ذخیره شد.")
                 else:
-                    await update.message.reply_photo(photo=InputFile(f, filename=os.path.basename(path)))
-            await asyncio.sleep(0.5)
-    except Exception as e:
-        logger.exception("خطا در stories")
-        await update.message.reply_text(f"❌ خطا: {str(e)}")
+                    await self.send_message(chat_id, "❌ لاگین ناموفق.")
+            except Exception as e:
+                await self.send_message(chat_id, f"❌ خطا: {str(e)}")
+            finally:
+                del self.user_sessions[user_id]
 
-async def highlights(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not downloader.is_instagrapi_logged_in and not downloader.is_logged_in:
-        await update.message.reply_text("❌ برای دانلود هایلایت نیاز به لاگین است.")
-        return
-    args = context.args
-    if not args:
-        await update.message.reply_text("❌ لطفاً نام کاربری را وارد کنید.\nمثال: /highlights therock")
-        return
-    username = args[0].strip()
-    await update.message.reply_text(f"⭐ در حال دانلود هایلایت‌های @{username} ...")
-    try:
-        highlights_list = await asyncio.to_thread(downloader.download_highlights, username)
-        if not highlights_list:
-            await update.message.reply_text("📭 هیچ هایلایتی یافت نشد.")
-            return
-        await update.message.reply_text(f"✅ {len(highlights_list)} آیتم از هایلایت‌ها دانلود شد. در حال ارسال...")
-        for item in highlights_list:
-            path = item['local_path']
-            if not os.path.exists(path):
-                continue
-            file_size = os.path.getsize(path)
-            if file_size > 50 * 1024 * 1024:
-                await update.message.reply_text(f"⚠️ فایل {item['id']} بزرگتر از 50MB است.")
-                continue
-            with open(path, 'rb') as f:
-                if item['is_video']:
-                    await update.message.reply_video(video=InputFile(f, filename=os.path.basename(path)))
-                else:
-                    await update.message.reply_photo(photo=InputFile(f, filename=os.path.basename(path)))
-            await asyncio.sleep(0.5)
-    except Exception as e:
-        logger.exception("خطا در highlights")
-        await update.message.reply_text(f"❌ خطا: {str(e)}")
+    async def get_updates(self):
+        """دریافت آپدیت‌ها از تلگرام با long polling"""
+        url = f"{self.api_url}/getUpdates"
+        params = {
+            'offset': self.offset,
+            'timeout': POLLING_TIMEOUT,
+            'allowed_updates': ['message']
+        }
+        async with aiohttp.ClientSession() as session:
+            try:
+                async with session.get(url, params=params) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        if data.get('ok'):
+                            for update in data.get('result', []):
+                                self.offset = update['update_id'] + 1
+                                await self.handle_command(update)
+            except Exception as e:
+                logger.error(f"خطا در getUpdates: {e}")
 
-# ========== دستورات لاگین ==========
-async def login_instaloader(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        await update.message.reply_text("⛔ شما اجازه استفاده از این دستور را ندارید.")
-        return
-    await update.message.reply_text("👤 لطفاً نام کاربری اینستاگرام را ارسال کنید:")
-    context.user_data["login_step"] = "instaloader_username"
+    async def run(self):
+        """حلقه اصلی ربات"""
+        logger.info("ربات با aiohttp شروع به کار کرد...")
+        # بارگذاری سشن‌ها
+        await self.load_sessions()
+        while True:
+            await self.get_updates()
+            await asyncio.sleep(1)  # کمی تاخیر برای جلوگیری از CPU usage بالا
 
-async def login_instagrapi(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not INSTAGRAPI_AVAILABLE:
-        await update.message.reply_text("❌ instagrapi نصب نیست. ابتدا نصب کنید.")
-        return
-    if not is_admin(update.effective_user.id):
-        await update.message.reply_text("⛔ شما اجازه استفاده از این دستور را ندارید.")
-        return
-    await update.message.reply_text("👤 لطفاً نام کاربری اینستاگرام را ارسال کنید:")
-    context.user_data["login_step"] = "instagrapi_username"
+    async def load_sessions(self):
+        """بارگذاری سشن‌های ذخیره شده"""
+        if os.path.exists("session/instagram_session"):
+            try:
+                self.downloader.IL.load_session_from_file(None, "session/instagram_session")
+                self.downloader.is_logged_in = True
+                logger.info("✅ سشن instaloader بارگذاری شد.")
+            except Exception as e:
+                logger.warning(f"⚠️ خطا در بارگذاری سشن instaloader: {e}")
 
-async def logout(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        await update.message.reply_text("⛔ شما اجازه استفاده از این دستور را ندارید.")
-        return
-    try:
-        os.remove("session/instagram_session")
-    except:
-        pass
-    try:
-        os.remove("session/instagrapi_session.json")
-    except:
-        pass
-    downloader.is_logged_in = False
-    downloader.is_instagrapi_logged_in = False
-    downloader.IL = instaloader.Instaloader()
-    downloader.ig_client = None
-    await update.message.reply_text("✅ سشن پاک شد و از حساب خارج شدید.")
+        if INSTAGRAPI_AVAILABLE and os.path.exists("session/instagrapi_session.json"):
+            try:
+                self.downloader.ig_client = Client()
+                self.downloader.ig_client.load_settings("session/instagrapi_session.json")
+                self.downloader.ig_client.get_timeline_feed()
+                self.downloader.is_instagrapi_logged_in = True
+                logger.info("✅ سشن instagrapi بارگذاری شد.")
+            except Exception as e:
+                logger.warning(f"⚠️ خطا در بارگذاری سشن instagrapi: {e}")
 
-async def handle_login_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        return
-    step = context.user_data.get("login_step")
-    if not step:
-        return
-    text = update.message.text.strip()
-    if step == "instaloader_username":
-        context.user_data["login_username"] = text
-        context.user_data["login_step"] = "instaloader_password"
-        await update.message.reply_text("🔒 لطفاً رمز عبور را ارسال کنید:")
-    elif step == "instaloader_password":
-        username = context.user_data.get("login_username")
-        password = text
-        await update.message.reply_text("🔄 در حال لاگین با instaloader...")
-        try:
-            success = await asyncio.to_thread(downloader.login, username, password)
-            if success:
-                await update.message.reply_text("✅ لاگین موفق. سشن ذخیره شد.")
-            else:
-                await update.message.reply_text("❌ لاگین ناموفق.")
-        except Exception as e:
-            await update.message.reply_text(f"❌ خطا: {str(e)}")
-        finally:
-            context.user_data.clear()
-    elif step == "instagrapi_username":
-        context.user_data["login_username"] = text
-        context.user_data["login_step"] = "instagrapi_password"
-        await update.message.reply_text("🔒 لطفاً رمز عبور را ارسال کنید:")
-    elif step == "instagrapi_password":
-        username = context.user_data.get("login_username")
-        password = text
-        await update.message.reply_text("🔄 در حال لاگین با instagrapi...")
-        try:
-            success = await asyncio.to_thread(downloader.login_instagrapi, username, password)
-            if success:
-                await update.message.reply_text("✅ لاگین موفق. سشن ذخیره شد.")
-            else:
-                await update.message.reply_text("❌ لاگین ناموفق.")
-        except Exception as e:
-            await update.message.reply_text(f"❌ خطا: {str(e)}")
-        finally:
-            context.user_data.clear()
-
+# ================== اجرای اصلی ==================
 async def main():
-    await load_sessions()
-    app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("profile", profile))
-    app.add_handler(CommandHandler("profilepic", profilepic))
-    app.add_handler(CommandHandler("download", download))
-    app.add_handler(CommandHandler("stories", stories))
-    app.add_handler(CommandHandler("highlights", highlights))
-    app.add_handler(CommandHandler("login_instaloader", login_instaloader))
-    app.add_handler(CommandHandler("login_instagrapi", login_instagrapi))
-    app.add_handler(CommandHandler("logout", logout))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_login_message))
-
-    logger.info("ربات شروع به کار کرد...")
+    bot = InstagramBot(TELEGRAM_BOT_TOKEN, ADMIN_USER_IDS)
     try:
-        await app.run_polling()
+        await bot.run()
+    except KeyboardInterrupt:
+        logger.info("ربات متوقف شد.")
     finally:
-        await downloader.close_aiohttp_session()
+        await bot.downloader.close_aiohttp_session()
 
 if __name__ == "__main__":
     asyncio.run(main())
